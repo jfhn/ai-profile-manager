@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { UsageSnapshot } from '@apm/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import { UsageDatabase } from './db.js';
@@ -9,13 +10,13 @@ const temporaryDirectories: string[] = [];
 const openDatabases: UsageDatabase[] = [];
 
 afterEach(() => {
-  for (const db of openDatabases.splice(0)) db.database.close();
+  for (const db of openDatabases.splice(0)) db.close();
   for (const directory of temporaryDirectories.splice(0)) {
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
-describe('UsageDatabase.latest', () => {
+describe('UsageDatabase', () => {
   it('keeps malformed JSON and structurally invalid rows out of runtime output without rewriting them', () => {
     const db = temporaryDatabase();
     insertRaw(db, 'malformed-json', '2026-01-01T00:00:00.000Z', '{');
@@ -51,7 +52,7 @@ describe('UsageDatabase.latest', () => {
     expect(db.latest()).toEqual({});
   });
 
-  it('allows a later valid row to supersede an invalid historical row', () => {
+  it('upserts one row per profile and lets a later valid snapshot supersede an invalid row', () => {
     const db = temporaryDatabase();
     const profileId = 'work/個人';
     insertRaw(db, profileId, '2026-01-01T00:00:00.000Z', {
@@ -62,10 +63,64 @@ describe('UsageDatabase.latest', () => {
       fetchedAt: '2026-01-01T00:01:00.000Z',
       source: 'later valid source',
     });
-    insertRaw(db, profileId, '2026-01-01T00:01:00.000Z', valid);
+    db.upsert(valid);
 
     expect(db.latest()).toEqual({ [profileId]: valid });
+    expect(rowCount(db)).toBe(1);
+
+    const newer = snapshot(profileId, {
+      fetchedAt: '2026-01-01T00:06:00.000Z',
+      windows: [window({ usedPercent: 50, remainingPercent: 50 })],
+    });
+    db.upsert(newer);
+
+    expect(db.latest()).toEqual({ [profileId]: newer });
+    expect(rowCount(db)).toBe(1);
+  });
+
+  it('migrates a legacy append-only snapshots table into one row per profile and drops the old table', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-usage-db-legacy-'));
+    temporaryDirectories.push(directory);
+    const file = path.join(directory, 'usage.db');
+
+    const raw = new DatabaseSync(file);
+    raw.exec(`
+      CREATE TABLE snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        snapshot TEXT NOT NULL
+      );
+      CREATE INDEX snapshots_profile_fetched_at ON snapshots(profile_id, fetched_at);
+    `);
+    const insertLegacy = raw.prepare(
+      'INSERT INTO snapshots (profile_id, fetched_at, snapshot) VALUES (?, ?, ?)',
+    );
+    const older = snapshot('p1', {
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      windows: [window({ usedPercent: 10, remainingPercent: 90 })],
+    });
+    const newer = snapshot('p1', {
+      fetchedAt: '2026-01-01T00:05:00.000Z',
+      windows: [window({ usedPercent: 30, remainingPercent: 70 })],
+    });
+    const p2Valid = snapshot('p2', { fetchedAt: '2026-01-01T00:01:00.000Z' });
+    insertLegacy.run('p1', older.fetchedAt, JSON.stringify(older));
+    insertLegacy.run('p1', newer.fetchedAt, JSON.stringify(newer));
+    insertLegacy.run('p2', p2Valid.fetchedAt, JSON.stringify(p2Valid));
+    // Malformed newer row for p2 must not hide its earlier valid snapshot.
+    insertLegacy.run('p2', '2026-01-01T00:06:00.000Z', '{not-json');
+    raw.close();
+
+    const db = new UsageDatabase(file);
+    openDatabases.push(db);
+
+    expect(db.latest()).toEqual({ p1: newer, p2: p2Valid });
     expect(rowCount(db)).toBe(2);
+    const legacyTable = db.database
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'snapshots'")
+      .get();
+    expect(legacyTable).toBeUndefined();
   });
 });
 
@@ -79,12 +134,14 @@ function temporaryDatabase(): UsageDatabase {
 
 function insertRaw(db: UsageDatabase, profileId: string, fetchedAt: string, value: unknown): void {
   db.database
-    .prepare('INSERT INTO snapshots (profile_id, fetched_at, snapshot) VALUES (?, ?, ?)')
+    .prepare(
+      'INSERT OR REPLACE INTO latest_snapshots (profile_id, fetched_at, snapshot) VALUES (?, ?, ?)',
+    )
     .run(profileId, fetchedAt, typeof value === 'string' ? value : JSON.stringify(value));
 }
 
 function rowCount(db: UsageDatabase): number {
-  const row = db.database.prepare('SELECT COUNT(*) AS count FROM snapshots').get() as {
+  const row = db.database.prepare('SELECT COUNT(*) AS count FROM latest_snapshots').get() as {
     count: number;
   };
   return row.count;
