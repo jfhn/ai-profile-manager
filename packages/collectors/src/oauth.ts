@@ -33,6 +33,8 @@ export async function fetchJson(
   }
 }
 
+const activeRefreshes = new Set<Promise<unknown>>();
+
 /**
  * Run at most one refresh per resolved home: concurrent collections for the
  * same profile must never race a single-use refresh token. Late callers join
@@ -46,7 +48,21 @@ export function refreshOnce<T>(
   const key = path.resolve(home);
   const pending = inFlight.get(key);
   if (pending) return pending;
-  const started = run().finally(() => inFlight.delete(key));
+  const started = run().finally(() => {
+    inFlight.delete(key);
+    activeRefreshes.delete(started);
+  });
   inFlight.set(key, started);
+  activeRefreshes.add(started);
   return started;
+}
+
+/**
+ * Wait for every in-flight OAuth token refresh to finish persisting before
+ * process exit so a rotated single-use refresh token is never lost mid-write.
+ */
+export async function waitForPendingRefreshes(): Promise<void> {
+  while (activeRefreshes.size > 0) {
+    await Promise.allSettled([...activeRefreshes]);
+  }
 }

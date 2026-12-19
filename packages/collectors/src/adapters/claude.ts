@@ -652,8 +652,14 @@ async function writeRefreshedCredentials(
     await fsp.writeFile(temp, JSON.stringify(updated), { mode: 0o600 });
     await fsp.chmod(temp, 0o600);
     await fsp.rename(temp, file);
-  } catch {
-    // Best-effort: the refreshed token still serves this collection.
+  } catch (error: unknown) {
+    // Best-effort: the refreshed token still serves this collection, but log
+    // the I/O failure so a lost single-use refresh token is not silent.
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : 'unknown';
+    console.error(`apm: failed to persist refreshed Claude credentials (${file}: ${code})`);
     await fsp.rm(temp, { force: true }).catch(() => {});
   }
   return next.accessToken;

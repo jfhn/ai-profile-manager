@@ -57,4 +57,39 @@ describe('daemon product surface', () => {
 
     expect(response.statusCode).toBe(404);
   });
+
+  it('closes promptly while an SSE client is connected to /api/events', async () => {
+    const sseDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-server-sse-'));
+    const sseConfig = resolveConfig({ dataDir: sseDataDir, port: 0 });
+    const sseDaemon = await startDaemon(sseConfig);
+    const controller = new AbortController();
+    try {
+      const address = sseDaemon.app.server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Expected TCP listening address');
+      }
+      const response = await fetch(
+        `http://127.0.0.1:${address.port}/api/events?token=${sseConfig.token}`,
+        { signal: controller.signal },
+      );
+      expect(response.status).toBe(200);
+      const reader = response.body?.getReader();
+      expect(reader).toBeDefined();
+      await reader?.read();
+
+      const startedAt = Date.now();
+      await Promise.race([
+        sseDaemon.close(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('daemon.close() hung with open SSE client')), 2_000),
+        ),
+      ]);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(fs.existsSync(sseConfig.runFile)).toBe(false);
+    } finally {
+      controller.abort();
+      await sseDaemon.close();
+      fs.rmSync(sseDataDir, { recursive: true, force: true });
+    }
+  });
 });
