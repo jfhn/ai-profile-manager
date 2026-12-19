@@ -105,7 +105,7 @@ async function startCommand(argv: string[]): Promise<void> {
 
   if (flags.foreground) {
     const handle = await startDaemon(config);
-    console.log(`apm daemon listening on ${handle.url}`);
+    console.log(`apm daemon listening on http://${handle.config.host}:${handle.config.port}`);
     if (flags.open) openBrowser(handle.url);
     return; // keeps running until SIGINT
   }

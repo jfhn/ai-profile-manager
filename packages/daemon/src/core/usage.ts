@@ -15,8 +15,6 @@ import { profileCacheDirectory } from './profilePaths.js';
 import type { AdapterRegistry } from './profiles.js';
 
 const REFRESH_INTERVAL_MS = 60_000;
-const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1_000;
-const RETENTION_MS = 30 * RETENTION_INTERVAL_MS;
 
 export function createUsageService(
   config: DaemonConfig,
@@ -26,54 +24,64 @@ export function createUsageService(
 ): UsageService {
   const db = new UsageDatabase(config.usageDb);
   const latest = db.latest();
+  const persisted: Record<string, UsageSnapshot> = { ...latest };
   let refreshTimer: NodeJS.Timeout | null = null;
-  let retentionTimer: NodeJS.Timeout | null = null;
-
-  function prune(): void {
-    db.deleteBefore(new Date(Date.now() - RETENTION_MS).toISOString());
-  }
+  let inFlight = 0;
+  let stopped = false;
 
   async function refresh(profileId?: string, options?: RefreshOptions): Promise<void> {
-    const targets = profileId
-      ? [profileOrThrow(profiles, profileId)]
-      : profiles.list().filter((profile) => profile.enabled && profile.status !== 'pending');
+    if (stopped) return;
+    inFlight += 1;
+    try {
+      const targets = profileId
+        ? [profileOrThrow(profiles, profileId)]
+        : profiles.list().filter((profile) => profile.enabled && profile.status !== 'pending');
 
-    for (const profile of targets) {
-      const cacheDir = profileCacheDirectory(config.cacheDir, profile.id);
-      let snapshot: UsageSnapshot;
-      try {
-        if (!isChildPath(config.cacheDir, cacheDir)) {
-          throw new Error('Invalid profile cache path');
+      for (const profile of targets) {
+        if (stopped) break;
+        const cacheDir = profileCacheDirectory(config.cacheDir, profile.id);
+        let snapshot: UsageSnapshot;
+        try {
+          if (!isChildPath(config.cacheDir, cacheDir)) {
+            throw new Error('Invalid profile cache path');
+          }
+          fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+          fs.chmodSync(cacheDir, 0o700);
+          const adapter = adapterRegistry[profile.provider];
+          if (!adapter) throw new Error(`No adapter for provider ${profile.provider}`);
+          const result = await adapter.collectUsage({
+            home: profile.home,
+            cacheDir,
+            allowNetwork: true,
+            // Replicas never rotate tokens — the sync owner is the sole
+            // background refresher; a replica reports the auth failure and the
+            // sync service pulls fresh credentials instead.
+            allowRefresh: profile.sync?.role !== 'replica',
+            force: options?.force === true,
+          });
+          snapshot = {
+            ...result,
+            profileId: profile.id,
+            fetchedAt: new Date().toISOString(),
+          };
+        } catch (error) {
+          snapshot = errorSnapshot(profile.id, new Date().toISOString(), error);
         }
-        fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-        fs.chmodSync(cacheDir, 0o700);
-        const adapter = adapterRegistry[profile.provider];
-        if (!adapter) throw new Error(`No adapter for provider ${profile.provider}`);
-        const result = await adapter.collectUsage({
-          home: profile.home,
-          cacheDir,
-          allowNetwork: true,
-          // Replicas never rotate tokens — the sync owner is the sole
-          // background refresher; a replica reports the auth failure and the
-          // sync service pulls fresh credentials instead.
-          allowRefresh: profile.sync?.role !== 'replica',
-          force: options?.force === true,
-        });
-        snapshot = {
-          ...result,
+        const previous = persisted[profile.id];
+        if (!previous || !snapshotMateriallyEqual(previous, snapshot)) {
+          db.upsert(snapshot);
+          persisted[profile.id] = snapshot;
+        }
+        latest[profile.id] = snapshot;
+        events.emit({
+          type: 'usage-updated',
           profileId: profile.id,
-          fetchedAt: new Date().toISOString(),
-        };
-      } catch (error) {
-        snapshot = errorSnapshot(profile.id, new Date().toISOString(), error);
+          snapshot,
+        });
       }
-      db.insert(snapshot);
-      latest[profile.id] = snapshot;
-      events.emit({
-        type: 'usage-updated',
-        profileId: profile.id,
-        snapshot,
-      });
+    } finally {
+      inFlight -= 1;
+      if (stopped && inFlight === 0) db.close();
     }
   }
 
@@ -85,22 +93,37 @@ export function createUsageService(
     refresh,
 
     start() {
-      if (refreshTimer) return;
-      prune();
+      if (refreshTimer || stopped) return;
       void refresh().catch(() => undefined);
       refreshTimer = setInterval(() => void refresh().catch(() => undefined), REFRESH_INTERVAL_MS);
       refreshTimer.unref();
-      retentionTimer = setInterval(prune, RETENTION_INTERVAL_MS);
-      retentionTimer.unref();
     },
 
     stop() {
+      stopped = true;
       if (refreshTimer) clearInterval(refreshTimer);
-      if (retentionTimer) clearInterval(retentionTimer);
       refreshTimer = null;
-      retentionTimer = null;
+      if (inFlight === 0) db.close();
     },
   };
+}
+
+/**
+ * Compare the meaningful usage payload while ignoring per-tick metadata
+ * (`fetchedAt`, `cacheStatus`, `source`, `retryAfterSeconds`) that churns on
+ * cache hits and cooldowns without changing the underlying quota or status.
+ */
+function snapshotMateriallyEqual(left: UsageSnapshot, right: UsageSnapshot): boolean {
+  return (
+    left.profileId === right.profileId &&
+    left.dataUpdatedAt === right.dataUpdatedAt &&
+    left.stale === right.stale &&
+    left.staleReason === right.staleReason &&
+    left.failureKind === right.failureKind &&
+    left.error === right.error &&
+    left.planType === right.planType &&
+    JSON.stringify(left.windows) === JSON.stringify(right.windows)
+  );
 }
 
 function profileOrThrow(profiles: ProfileService, id: string) {

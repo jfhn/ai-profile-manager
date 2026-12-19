@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
+import { waitForPendingRefreshes } from '@apm/collectors';
 import type { ApiError, OverviewResponse, StatusResponse } from '@apm/shared';
 import { ensureDirs, removeRunFile, writeRunFile, type DaemonConfig } from './config.js';
 import { ApiFailure, type AppContext } from './context.js';
@@ -54,7 +55,7 @@ export async function createContext(config: DaemonConfig): Promise<AppContext> {
 export async function startDaemon(config: DaemonConfig): Promise<DaemonHandle> {
   const ctx = await createContext(config);
 
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, forceCloseConnections: true });
 
   // ---- security gates -----------------------------------------------------
   app.addHook('onRequest', async (req, reply) => {
@@ -169,16 +170,32 @@ export async function startDaemon(config: DaemonConfig): Promise<DaemonHandle> {
     closed = true;
     ctx.sync.stop();
     ctx.usage.stop();
-    // Upgraded sockets are not owned by Fastify. Close them explicitly or
-    // app.close() waits forever while a terminal client remains attached.
-    await terminalWs.close();
-    await ctx.sessions.shutdown();
-    await ctx.targets.close();
-    removeRunFile(config);
-    await app.close();
+    try {
+      // Upgraded sockets are not owned by Fastify. Close them explicitly or
+      // app.close() waits forever while a terminal client remains attached.
+      await terminalWs.close();
+      await ctx.sessions.shutdown();
+      await ctx.targets.close();
+      await app.close();
+      // Let any single-use OAuth refresh token rotation finish writing to disk
+      // before the process exits. Each request is capped at 8s.
+      await waitForPendingRefreshes();
+    } finally {
+      removeRunFile(config);
+    }
   };
-  process.once('SIGINT', () => void close().then(() => process.exit(0)));
-  process.once('SIGTERM', () => void close().then(() => process.exit(0)));
+  const shutdown = () => {
+    void close()
+      .then(() => process.exit(0))
+      .catch((error: unknown) => {
+        console.error(
+          `apm: shutdown failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        process.exit(1);
+      });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   return { config, url, app, close };
 }

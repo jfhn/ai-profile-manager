@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { codexAdapter } from './codex.js';
 
 const dirs: string[] = [];
@@ -433,5 +434,35 @@ describe('codex adapter', () => {
     expect(urls).toEqual([USAGE_URL, TOKEN_URL, USAGE_URL]);
     expect(result.cacheStatus).toBe('live');
     expect(fs.readFileSync(path.join(dir, 'auth.json'), 'utf8')).toBe(JSON.stringify(cliRotated));
+  });
+
+  it('skips scanning local session logs when the usage endpoint cache is fresh', async () => {
+    const dir = home();
+    const cacheDir = path.join(dir, 'cache');
+    writeSession(dir, '2025-01-09T23:00:00Z', localLimits());
+    writeAuth(dir);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cacheDir, 'codex-usage.json'),
+      JSON.stringify({ updatedAt: new Date(now - 60_000).toISOString(), usage: whamUsage() }),
+    );
+
+    const readdirSpy = vi.spyOn(fsp, 'readdir');
+    try {
+      const result = await codexAdapter.collectUsage({
+        home: dir,
+        cacheDir,
+        allowNetwork: true,
+        now,
+        fetchImpl: () => {
+          throw new Error('should not fetch');
+        },
+      });
+      expect(result.cacheStatus).toBe('cache');
+      expect(result.windows).toEqual([expect.objectContaining({ id: 'weekly', usedPercent: 55 })]);
+      expect(readdirSpy).not.toHaveBeenCalled();
+    } finally {
+      readdirSpy.mockRestore();
+    }
   });
 });

@@ -100,8 +100,9 @@ export const codexAdapter: ProviderAdapter = {
 async function collectCodexUsage(ctx: CollectContext): Promise<CollectResult> {
   const nowMs = ctx.now ?? Date.now();
   try {
-    const local = await collectLocalCodexUsage(ctx, nowMs);
-    if (!ctx.allowNetwork) return local;
+    let localPromise: Promise<CollectResult> | null = null;
+    const getLocal = () => (localPromise ??= collectLocalCodexUsage(ctx, nowMs));
+    if (!ctx.allowNetwork) return await getLocal();
 
     const usageFile = path.join(ctx.cacheDir, 'codex-usage.json');
     const usageCache = await readUsageCache(usageFile, nowMs);
@@ -121,7 +122,7 @@ async function collectCodexUsage(ctx: CollectContext): Promise<CollectResult> {
       usageCache.errorAgeMs <= USAGE_COOLDOWN_MS &&
       !(await credentialsChangedSince(ctx.home, usageCache.errorAt, nowMs))
     ) {
-      return cooldownFallback(local, usageCache);
+      return cooldownFallback(await getLocal(), usageCache);
     }
 
     const fetched = await fetchCodexUsage(ctx, nowMs);
@@ -172,6 +173,7 @@ async function collectCodexUsage(ctx: CollectContext): Promise<CollectResult> {
         error: safeReason(reason),
       };
     }
+    const local = await getLocal();
     if (local.windows.length) {
       return {
         ...local,
@@ -596,8 +598,14 @@ async function writeAuthAtomic(file: string, value: unknown): Promise<void> {
     await fsp.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
     await fsp.chmod(temp, 0o600);
     await fsp.rename(temp, file);
-  } catch {
-    // Persisting is best-effort: the in-memory tokens still serve this run.
+  } catch (error: unknown) {
+    // Persisting is best-effort: the in-memory tokens still serve this run,
+    // but log the I/O failure so a lost single-use refresh token is not silent.
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : 'unknown';
+    console.error(`apm: failed to persist refreshed Codex credentials (${file}: ${code})`);
     await fsp.rm(temp, { force: true }).catch(() => undefined);
   }
 }

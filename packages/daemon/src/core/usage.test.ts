@@ -141,6 +141,98 @@ describe('usage service', () => {
     }
     expect(collect.mock.calls.at(-1)?.[0].force).toBe(false);
   });
+
+  it('skips SQLite writes when only volatile per-tick metadata changes, while still emitting updates', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-usage-dedup-test-'));
+    temporaryDirectories.push(directory);
+    const config = resolveConfig({ dataDir: directory });
+    ensureDirs(config);
+
+    let call = 0;
+    const collect = vi.fn(async (): Promise<CollectResult> => {
+      call += 1;
+      if (call === 1) {
+        return {
+          ...cannedResult(),
+          source: 'Codex usage endpoint',
+          cacheStatus: 'live',
+          dataUpdatedAt: '2026-01-01T00:00:00.000Z',
+        };
+      }
+      if (call === 2) {
+        return {
+          ...cannedResult(),
+          source: 'Codex usage endpoint cache',
+          cacheStatus: 'cache',
+          dataUpdatedAt: '2026-01-01T00:00:00.000Z',
+          retryAfterSeconds: 240,
+        };
+      }
+      return {
+        ...cannedResult(),
+        source: 'Codex usage endpoint',
+        cacheStatus: 'live',
+        dataUpdatedAt: '2026-01-01T00:05:00.000Z',
+        windows: [
+          { id: 'weekly', label: '7d', usedPercent: 30, remainingPercent: 70, resetAt: null },
+        ],
+      };
+    });
+
+    const events = createEventBus();
+    const emitted: string[] = [];
+    events.subscribe((event) => {
+      if (event.type === 'usage-updated') emitted.push(event.snapshot.cacheStatus);
+    });
+    const adapters: AdapterRegistry = {
+      claude: fakeAdapter('claude', collect),
+      codex: fakeAdapter('codex', collect),
+      cursor: fakeAdapter('cursor', collect),
+    };
+    const profiles = createProfileService(config, events, adapters);
+    const profile = await profiles.create({
+      provider: 'codex',
+      label: 'dedup',
+      home: makeCredentialHome(directory, 'dedup'),
+    });
+
+    const usage = createUsageService(config, events, profiles, adapters);
+    try {
+      await usage.refresh();
+      const firstPersisted = usage.latest()[profile.id];
+      expect(firstPersisted?.cacheStatus).toBe('live');
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await usage.refresh();
+      // In-memory latest and SSE events still reflect the cache-hit tick.
+      expect(usage.latest()[profile.id]?.cacheStatus).toBe('cache');
+      expect(usage.latest()[profile.id]?.fetchedAt).not.toBe(firstPersisted?.fetchedAt);
+      expect(emitted).toEqual(['live', 'cache']);
+
+      // On disk, the unchanged cache hit did not rewrite SQLite.
+      const reopenedAfterCache = createUsageService(config, createEventBus(), profiles, adapters);
+      try {
+        expect(reopenedAfterCache.latest()[profile.id]).toEqual(firstPersisted);
+      } finally {
+        reopenedAfterCache.stop();
+      }
+
+      // A meaningful change does persist to SQLite.
+      await usage.refresh();
+      expect(emitted).toEqual(['live', 'cache', 'live']);
+      const reopenedAfterChange = createUsageService(config, createEventBus(), profiles, adapters);
+      try {
+        expect(reopenedAfterChange.latest()[profile.id]?.windows[0]?.usedPercent).toBe(30);
+        expect(reopenedAfterChange.latest()[profile.id]?.dataUpdatedAt).toBe(
+          '2026-01-01T00:05:00.000Z',
+        );
+      } finally {
+        reopenedAfterChange.stop();
+      }
+    } finally {
+      usage.stop();
+    }
+  });
 });
 
 function makeCredentialHome(parent: string, name: string): string {
